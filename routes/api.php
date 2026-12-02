@@ -12,9 +12,11 @@ Route::prefix('v1')
         Route::controller(MerchantVoucherController::class)
             ->prefix('merchant/vouchers')
             ->group(function () {
+                Route::get('/', 'index');
                 Route::post('/', 'store');
                 Route::get('{code}', 'show');
                 Route::post('{code}/block', 'block');
+                Route::post('{code}/unblock', 'unblock');
             });
 
         Route::controller(PosVoucherController::class)

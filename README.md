@@ -4,6 +4,15 @@ Malé API a webový formulár pre darčekové poukážky na multi-tenant platfor
 
 **Stack:** PHP 8.4 (kompatibilné s 8.3+), Laravel 12, PostgreSQL 16, Docker Compose.
 
+## TL;DR
+
+- **Spustenie:** `make up` → http://localhost:8000/obchod-a/poukazka (kód `GIFT-DEMO-AAAA`). API kľúče demo obchodov sú v [sekcii 1](#demo-obchody), curl príklady v [sekcii 2](#2-api).
+- **Hotové:** obchodník vytvára, vypisuje (filter podľa stavu, stránkovanie), zobrazuje s históriou, blokuje a odblokuje poukážky; pokladňa uplatňuje a vracia sumy; zákazník overuje zostatok na `/{obchod}/poukazka`.
+- **Peniaze:** celé centy, nemenný ledger (append-only aj na úrovni DB triggera), `SELECT … FOR UPDATE` proti dvojitému míňaniu – overené skriptom s 20 paralelnými požiadavkami.
+- **Retry pokladne je bezpečný:** uplatnenie je idempotentné cez číslo objednávky, vrátenie cez voliteľnú `reference`.
+- **Multi-tenancy:** obchod iba z API kľúča, poukážka iného obchodu je `404` ako neexistujúca.
+- **Kvalita:** `make check` = Pint + Larastan (level max) + 154 testov proti PostgreSQL; to isté beží v GitHub Actions (`.github/workflows/ci.yml`).
+
 ---
 
 ## 1. Ako to spustiť
@@ -57,7 +66,7 @@ Voliteľne `--slug=ruza`.
 docker compose exec app php artisan test
 ```
 
-Testy bežia proti **PostgreSQL** (samostatná databáza `vouchers_test`, vytvorí ju init skript), nie SQLite – CHECK constrainty, partial unique index, trigger a `FOR UPDATE` sa správajú len v skutočnom Postgres. Aktuálne: **138 testov, 546 asercií**.
+Testy bežia proti **PostgreSQL** (samostatná databáza `vouchers_test`, vytvorí ju init skript), nie SQLite – CHECK constrainty, partial unique index, trigger a `FOR UPDATE` sa správajú len v skutočnom Postgres. Aktuálne: **154 testov, 610 asercií**.
 
 Statická analýza (Larastan / PHPStan na najprísnejšej úrovni `max`, bez výnimiek a baseline):
 
@@ -65,7 +74,7 @@ Statická analýza (Larastan / PHPStan na najprísnejšej úrovni `max`, bez vý
 make analyse
 ```
 
-Všetko naraz – Pint, Larastan, testy (to isté, čo by bežalo v CI):
+Všetko naraz – Pint, Larastan, testy (to isté beží v GitHub Actions, `.github/workflows/ci.yml`):
 
 ```bash
 make check
@@ -109,9 +118,11 @@ export KEY=shp_demo_obchod_a_local_only_0000000000000
 
 | Metóda | Endpoint | Kto | Popis |
 |---|---|---|---|
+| GET | `/merchant/vouchers` | obchodník | zoznam (filter podľa stavu, stránkovanie) |
 | POST | `/merchant/vouchers` | obchodník | vytvorenie poukážky |
 | GET | `/merchant/vouchers/{code}` | obchodník | detail + história použitia |
 | POST | `/merchant/vouchers/{code}/block` | obchodník | zablokovanie (idempotentné) |
+| POST | `/merchant/vouchers/{code}/unblock` | obchodník | odblokovanie (idempotentné) |
 | POST | `/pos/vouchers/redeem` | pokladňa | uplatnenie na objednávku |
 | POST | `/pos/vouchers/refund` | pokladňa | vrátenie pri zrušení objednávky |
 | GET | `/{obchod}/poukazka` (web) | zákazník | formulár na overenie zostatku |
@@ -157,6 +168,21 @@ curl -s -X POST http://localhost:8000/api/v1/merchant/vouchers \
 
 `status` je uložený stav (`active` / `blocked`), `state` je vypočítaný (`active` / `depleted` / `expired` / `blocked`) a `is_usable` hovorí, či sa dá práve teraz uplatniť.
 
+### GET `/merchant/vouchers` – zoznam
+
+| Parameter | |
+|---|---|
+| `state` | voliteľný filter: `active` / `depleted` / `expired` / `blocked` (rovnaký vypočítaný stav ako v detaile) |
+| `per_page` | 1–100, predvolene 25 |
+| `page` | strana od 1 |
+
+```bash
+curl -s "http://localhost:8000/api/v1/merchant/vouchers?state=active&per_page=10" \
+  -H "Authorization: Bearer $KEY" -H "Accept: application/json"
+```
+
+`200 OK` – najnovšie poukážky prvé, rovnaký tvar ako detail, ale **bez `transactions`** (história je v detaile), plus štandardné Laravel `links` a `meta` (`current_page`, `last_page`, `per_page`, `total`).
+
 ### GET `/merchant/vouchers/{code}` – detail a história
 
 ```bash
@@ -185,6 +211,15 @@ curl -s -X POST http://localhost:8000/api/v1/merchant/vouchers/VIANOCE-2026/bloc
 ```
 
 `200 OK` – detail poukážky so `"status": "blocked"`, `"is_usable": false`.
+
+### POST `/merchant/vouchers/{code}/unblock` – odblokovanie
+
+```bash
+curl -s -X POST http://localhost:8000/api/v1/merchant/vouchers/VIANOCE-2026/unblock \
+  -H "Authorization: Bearer $KEY" -H "Accept: application/json"
+```
+
+`200 OK` – detail so `"status": "active"`, `blocked_at` a `blocked_reason` sú `null`. Odblokovanie aktívnej poukážky nič nezmení. Expiráciu ani zostatok neobnovuje: vyčerpaná poukážka zostane `depleted`.
 
 ### POST `/pos/vouchers/redeem` – uplatnenie
 
@@ -347,11 +382,11 @@ Skúste http://localhost:8000/obchod-a/poukazka s kódom `GIFT-DEMO-AAAA`.
 1. **Oddelené oprávnenia kľúčov.** Teraz má obchod jeden kľúč na všetko. Pokladňa by nemala vedieť vytvárať poukážky – kľúče so scope (`merchant`, `pos`), viac kľúčov na obchod, rotácia a revokácia (`shop:rotate-key`), `last_used_at`.
 2. **Audit a observabilita.** Kto poukážku vytvoril/zablokoval (používateľ v administrácii, nie len obchod), štruktúrované logy s `shop_id` a `request_id`, metriky (počet uplatnení, zamietnutí, 429), alert na podozrivé hádanie kódov.
 3. **Lepšia ochrana proti hádaniu kódov:** limit aj per kód/obchod, CAPTCHA po N neúspechoch, prípadne dlhšie kódy (12 znakov) pre obchody s veľkými hodnotami. Daň za súčasný limit 1000/hod na obchod: jeden klient (30/min z IP) ho vie za ~35 minút vyčerpať a formulár obchodu potom do konca hodiny vracia 429 aj skutočným zákazníkom – do produkcie by som na obchod počítal iba neúspešné pokusy.
-4. **Odblokovanie a ďalšie operácie obchodníka:** `unblock`, zoznam poukážok so stránkovaním a filtrom, predĺženie platnosti, manuálna korekcia zostatku (ako ďalší záznam v ledgeri, nikdy UPDATE), hromadné generovanie kódov pre tlač kartičiek.
+4. **Ďalšie operácie obchodníka:** predĺženie platnosti, manuálna korekcia zostatku (ako ďalší záznam v ledgeri, nikdy UPDATE), hromadné generovanie kódov pre tlač kartičiek.
 5. **Webhooky / notifikácie** (poukážka uplatnená, blíži sa expirácia) cez frontu, e-mail zákazníkovi s kódom.
 6. **Účtovné a právne veci:** poukážka je z pohľadu DPH a účtovníctva záväzok – export ledgeru, reporty nevyčerpaných zostatkov, pravidlá pre expirované zostatky. Retencia a GDPR (ak sa k poukážke viaže e-mail príjemcu).
 7. **Silnejšia ochrana dát v DB:** samostatná DB rola pre aplikáciu s `GRANT SELECT, INSERT` na ledger (trigger chráni pred bugmi, nie pred kompromitovanou aplikáciou, ktorá je vlastníkom tabuľky); deferred constraint trigger, ktorý pri commite overí `vouchers.balance_cents` = posledný `balance_after_cents`; kódy poukážok uložené ako HMAC (lookup) + šifrovaný stĺpec (zobrazenie), aby únik DB neodhalil všetky platné kódy; `GET /merchant/vouchers/{code}` presunúť na POST, aby kód nebol v access logoch.
-8. **Produkčný runtime:** namiesto vstavaného PHP servera PHP-FPM / FrankenPHP za Nginx/Caddy, Redis pre cache a rate limiter, read replika pre reporting, OpenAPI špecifikácia, CI pipeline (`make check` = Pint + Larastan + testy proti Postgres, v GitHub Actions s Postgres service kontajnerom), Sentry.
+8. **Produkčný runtime:** namiesto vstavaného PHP servera PHP-FPM / FrankenPHP za Nginx/Caddy, Redis pre cache a rate limiter, read replika pre reporting, OpenAPI špecifikácia, Sentry. Odblokovanie zatiaľ nenecháva stopu, kto a kedy blokoval – patrí to do auditu (bod 2).
 9. **Viac mien** – teraz natvrdo EUR (stĺpec `currency` by bolo treba pridať skôr, než vznikne prvá produkčná poukážka).
 10. **Multi-tenancy na úrovni DB** – pre platformu s tisíckami obchodov by som zvážil Postgres Row-Level Security ako druhú vrstvu nad aplikačným scopingom.
 
@@ -394,6 +429,7 @@ Celé riešenie som robil s **Claude Code** (Claude Opus) v termináli, zhruba v
      - **dátum s časom pretiekol** – `2027-02-31T12:00:00+01:00` alebo `T24:00` sa potichu uložil ako iný deň (ochrana bola len pri samotnom dátume),
      - **neúspešné prihlásenia z jednej IP blokovali aj platné kľúče** – jedna zle nastavená pokladňa za spoločnou NAT/egress IP by odstavila ostatné obchody; limit teraz brzdí iba neplatné kľúče,
      - retry refundu so známou `reference`, ale preklepom v objednávke dostal `422 order_not_redeemed` namiesto `409 refund_reference_conflict`; história v API teraz ukazuje aj `reference` storna.
+     - Podľa vlastného hodnotenia oproti zadaniu som potom doplnil **zoznam poukážok** (filter podľa vypočítaného stavu v SQL s rovnakou prioritou ako `state()`, stránkovanie, index `(shop_id, id)`), **odblokovanie**, **CI workflow** a TL;DR na začiatok README – všetko s testami.
      - **Neprijal som:** Policies namiesto tenant-scoped `findForShopOrFail` (nepridajú ochranu, len vrstvu), presun duplicitného `amountCents()` do spoločnej triedy (kozmetika), stránkovanie histórie v detaile (poukážka má jednotky až desiatky záznamov), `Secure` cookie a HSTS (vec produkčného nasadenia za TLS proxy, lokálne beží HTTP) a zmenu limitu formulára na obchod – trade-off som zdokumentoval v sekcii 4.
 
    Niektoré nálezy som vedome neprijal alebo len zdokumentoval (napr. oddelené scope kľúčov, HMAC kódov, RLS) – sú v sekcii 4.

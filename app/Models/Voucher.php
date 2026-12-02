@@ -83,6 +83,34 @@ class Voucher extends Model
             ->first() ?? throw new VoucherNotFoundException;
     }
 
+    /**
+     * SQL obdoba state() s rovnakou prioritou (blokovaná > expirovaná > vyčerpaná > aktívna),
+     * aby filter v zozname vždy sedel so stavom v odpovedi.
+     *
+     * @param  Builder<self>  $query
+     */
+    public function scopeInState(Builder $query, VoucherState $state, ?CarbonInterface $at = null): void
+    {
+        $at ??= now();
+
+        if ($state === VoucherState::Blocked) {
+            $query->where('status', VoucherStatus::Blocked);
+
+            return;
+        }
+
+        $query->where('status', VoucherStatus::Active);
+
+        if ($state === VoucherState::Expired) {
+            $query->where('expires_at', '<=', $at);
+
+            return;
+        }
+
+        $query->where(fn (Builder $q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', $at))
+            ->where('balance_cents', $state === VoucherState::Depleted ? '=' : '>', 0);
+    }
+
     public function isBlocked(): bool
     {
         return $this->status === VoucherStatus::Blocked;
